@@ -118,6 +118,10 @@ def status(pdir: Path) -> dict:
     with_geometry = [p for p in pages if _has_geometry(masks, p)]
     with_meta = [p for p in pages if (masks / f'{p}{META_SUFFIX}').exists()]
     detector_ran = bool(m['workflow_status'].get('model_applied'))
+    # after detect, a page where it found nothing needs no reading (vlm read skips it)
+    with_vessels = [p for p in with_geometry if _polygons(pdir, p)[0]]
+    empty = [p for p in with_geometry if p not in with_vessels] if detector_ran else []
+    pending = [p for p in pages if p not in with_meta and p not in empty]
     cards = sorted((pdir / 'cards').glob('*_mask_layer_*.png'))
     class_csv = pdir / 'cards_modified' / 'classifications.csv'
 
@@ -130,8 +134,8 @@ def status(pdir: Path) -> dict:
     class_stale = class_csv.exists() and newest(cards) > class_csv.stat().st_mtime
     if not pages:
         nxt = 'ingest a PDF (ingest)'
-    elif len(with_meta) < len(pages):
-        nxt = (f'{len(pages) - len(with_meta)} pages have no LLM annotation (vessels + data) yet: '
+    elif pending:
+        nxt = (f'{len(pending)} pages have no LLM annotation (vessels + data) yet: '
                '`vlm --pending`, or `view` + `annotate` page by page'
                + ('' if detector_ran else ' (optionally run `detect` first and review its vessels)'))
     elif not cards or cards_stale:
@@ -143,7 +147,8 @@ def status(pdir: Path) -> dict:
     return {
         'project_id': pdir.name, 'name': m.get('project_name'), 'path': str(pdir),
         'pages': len(pages), 'detector_ran': detector_ran,
-        'pages_with_vessels': len([p for p in with_geometry if _polygons(pdir, p)[0]]),
+        'pages_with_vessels': len(with_vessels),
+        'pages_without_vessels_after_detect': len(empty),
         'pages_with_llm_annotation': len(with_meta),
         'pages_reviewed_by_human': len(m['workflow_status'].get('reviewed_images', [])),
         'cards': len(cards), 'cards_stale': cards_stale,
@@ -714,6 +719,11 @@ def classify_cards(pdir: Path, flip_vertical=True, flip_horizontal=True, process
                    key=lambda f: natural_key(f.name)) if cards.exists() else []
     if not files:
         raise LensError('No cards to classify: run extract first')
+    # images of cards that no longer exist (an earlier extract) would end up in the export
+    current = {f.name for f in files}
+    for f in out.iterdir():
+        if f.suffix.lower() in ('.png', '.jpg', '.jpeg') and f.name not in current:
+            f.unlink()
     results, cancelled = [], False
     for k, f in enumerate(files):
         if cancel and cancel():

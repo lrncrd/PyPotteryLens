@@ -1253,7 +1253,8 @@ def read_polygons_sidecar(masks_dir, base_filename: str) -> dict:
                         clean_pts = [[round(float(pt[0][0]), 1), round(float(pt[0][1]), 1)] for pt in approx if len(pt) > 0]
                         if len(clean_pts) >= 3:
                             cleaned_polygons.append(clean_pts)
-                            modified = True
+                            # rewrite only if simplifying changed it, or every read touches the file
+                            modified = modified or clean_pts != poly
                         else:
                             cleaned_polygons.append(poly)
                     else:
