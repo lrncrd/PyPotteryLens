@@ -100,6 +100,7 @@ from utils import (
 )
 
 from project_manager import ProjectManager, _natural_sort_key
+import lens_core
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'pypotterylens-secret-key-2024'
@@ -3707,100 +3708,44 @@ def serve_static(filename):
 
 @app.route('/api/projects/<project_id>/postprocess', methods=['POST'])
 def process_project_cards(project_id):
-    """Process all cards in a project with classification model"""
+    """Process all cards in a project with classification model
+    (lens_core.classify_cards, shared with the CLI)."""
     try:
-        # Verify project exists
         project_metadata = project_manager.get_project(project_id)
         if not project_metadata:
             return jsonify({'error': 'Project not found', 'success': False}), 404
-        
+
         data = request.json
-        flip_vertical = data.get('flip_vertical', True)
-        flip_horizontal = data.get('flip_horizontal', True)
-        
-        # Get project paths
         cards_path = project_manager.get_project_path(project_id, 'cards')
-        cards_modified_path = project_manager.get_project_path(project_id, 'cards_modified')
-        
         if not cards_path or not cards_path.exists():
             return jsonify({'error': 'No cards folder found in project', 'success': False}), 404
-        
-        # Create cards_modified folder
-        cards_modified_path.mkdir(exist_ok=True)
-        
-        # Set flip options
-        second_step_processor.set_flip_options(flip_vertical, flip_horizontal)
-        
-        def _natural_key(s):
-            return [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', str(s.name))]
-
-        # Get all card images
-        card_files = sorted([f for f in cards_path.iterdir() if f.suffix.lower() in ['.png', '.jpg', '.jpeg']],
-                           key=_natural_key)
-        
-        if not card_files:
+        total = len([f for f in cards_path.iterdir() if f.suffix.lower() in ['.png', '.jpg', '.jpeg']])
+        if not total:
             return jsonify({'error': 'No card images found', 'success': False}), 404
-        
-        total_cards = len(card_files)
-        
+
         # Initialize progress (also resets any stale cancel flag from a
         # previous, unrelated operation)
-        start_operation_progress('postprocess', total_cards, 'Starting post-processing...')
+        start_operation_progress('postprocess', total, 'Starting post-processing...')
+        try:
+            result = lens_core.classify_cards(
+                project_manager.get_project_path(project_id),
+                data.get('flip_vertical', True), data.get('flip_horizontal', True),
+                processor=second_step_processor,
+                progress=lambda i, n, name: update_operation_progress(
+                    'postprocess', i, n, f'Processing card {i} of {n} • {name}'),
+                cancel=lambda: operation_progress.get('cancel_requested'))
+        finally:
+            clear_operation_progress()
 
-        # Process each card
-        results = []
-        was_cancelled = False
-        for idx, card_file in enumerate(card_files):
-            if operation_progress.get('cancel_requested'):
-                was_cancelled = True
-                break
-            try:
-                # Update progress
-                card_name = card_file.stem
-                update_operation_progress('postprocess', idx + 1, total_cards, 
-                                        f'Processing card {idx + 1} of {total_cards} • {card_name}')
-                
-                # Process the image
-                type_pred, pos_pred, rot_pred, transformed_image = second_step_processor.process_image(str(card_file))
-                
-                if all((type_pred, pos_pred, rot_pred)) and transformed_image:
-                    # Save transformed image to cards_modified
-                    transformed_path = cards_modified_path / card_file.name
-                    transformed_image.save(transformed_path)
-                    
-                    results.append({
-                        'filename': card_file.name,
-                        'type': type_pred,
-                        'position': pos_pred,
-                        'rotation': rot_pred
-                    })
-                    print(f"Processed {card_file.name}: Type={type_pred}, Pos={pos_pred}, Rot={rot_pred}")
-                    
-            except Exception as e:
-                print(f"Error processing {card_file.name}: {e}")
-                continue
-        
-        # Clear progress
-        clear_operation_progress()
-        
-        # Save classifications
-        if results:
-            import pandas as pd
-            results_df = pd.DataFrame(results)
-            classifications_path = cards_modified_path / 'classifications.csv'
-            results_df.to_csv(classifications_path, index=False)
-            print(f"Saved classifications for {len(results)} cards")
-        
         return jsonify({
-            'message': f'Successfully processed {len(results)} cards',
-            'count': len(results),
+            'message': f"Successfully processed {result['count']} cards",
+            'count': result['count'],
             'success': True,
-            'cancelled': was_cancelled
+            'cancelled': result['cancelled']
         })
-        
+
     except Exception as e:
         clear_operation_progress()
-        print(f"Error processing project cards: {e}")
         import traceback
         traceback.print_exc()
         return jsonify({'error': str(e), 'success': False}), 500
@@ -3892,18 +3837,7 @@ def _excluded_cards_path(cards_modified_dir):
     return Path(cards_modified_dir) / 'excluded_cards.json'
 
 
-def _read_excluded_cards(cards_modified_dir):
-    """Return the list of excluded card filenames (empty if none)."""
-    path = _excluded_cards_path(cards_modified_dir)
-    if not path.exists():
-        return []
-    try:
-        with open(path) as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else data.get('excluded', [])
-    except Exception as e:
-        print(f"Error reading excluded_cards.json: {e}")
-        return []
+_read_excluded_cards = lens_core.read_excluded_cards
 
 
 def _write_excluded_cards(cards_modified_dir, filenames):
@@ -4059,281 +3993,47 @@ def merge_project_annotations(project_id):
         return jsonify({'error': str(e), 'success': False}), 500
 
 
-def _write_metadata_csv(df, path):
-    """Write the export CSV so any reader gets one row per record: every field
-    quoted, embedded line breaks flattened, UTF-8 BOM so Excel keeps accents."""
-    df.replace(r'\s*[\r\n]+\s*', ' ', regex=True).to_csv(
-        path, index=False, encoding='utf-8-sig', quoting=csv.QUOTE_ALL, lineterminator='\r\n')
+_write_metadata_csv = lens_core.write_metadata_csv
 
 
 @app.route('/api/projects/<project_id>/export', methods=['POST'])
 def export_project_results(project_id):
-    """Export final results for a project (with auto-merge if CSV exists)"""
+    """Export final results for a project (with auto-merge if CSV exists).
+    The work is done by lens_core.export_project, shared with the CLI."""
     try:
-        # Verify project exists
         project_metadata = project_manager.get_project(project_id)
         if not project_metadata:
             return jsonify({'error': 'Project not found', 'success': False}), 404
-        
+
         data = request.json
         acronym = data.get('acronym')
         include_xlsx = bool(data.get('xlsx'))
-        
+
         if not acronym:
             return jsonify({'error': 'Acronym is required', 'success': False}), 400
-        
-        # Validate acronym
         if not acronym.replace('_', '').isalnum():
             return jsonify({'error': 'Acronym can only contain letters, numbers, and underscores', 'success': False}), 400
-        
-        # Get project paths
-        cards_path = project_manager.get_project_path(project_id, 'cards')
-        cards_modified_path = project_manager.get_project_path(project_id, 'cards_modified')
-        project_path = project_manager.get_project_path(project_id)
-        
-        if not cards_path or not cards_path.exists():
-            return jsonify({'error': 'No cards folder found', 'success': False}), 404
-        
-        # Auto-merge: read tabular data directly from cards/mask_info.csv (always up to date)
-        combined_csv_path = cards_path / 'mask_info.csv'
-        if combined_csv_path.exists():
-            print(f"Found combined CSV, merging with classifications...")
-            try:
-                # Merge the CSVs
-                import pandas as pd
-                
-                # Load combined CSV (tabular data)
-                combined_df = pd.read_csv(combined_csv_path)
-                print(f"Loaded combined CSV with {len(combined_df)} rows")
-                print(f"Combined CSV columns: {list(combined_df.columns)}")
-                
-                # Load classifications if they exist
-                classifications_path = cards_modified_path / 'classifications.csv' if cards_modified_path else None
-                if classifications_path and classifications_path.exists():
-                    classifications_df = pd.read_csv(classifications_path)
-                    print(f"Loaded classifications CSV with {len(classifications_df)} rows")
-                    print(f"Classifications CSV columns: {list(classifications_df.columns)}")
-                    
-                    # mask_info.csv names the card in `mask_file` (older files: `filename`), while
-                    # classifications.csv uses `filename` with the extension: join on the name without it.
-                    # (It used to require `filename` in both, so with the current mask_info.csv the join
-                    # never happened and the export lost type/position/rotation.)
-                    key_col = next((c for c in ('mask_file', 'filename') if c in combined_df.columns), None)
-                    if key_col and 'filename' in classifications_df.columns:
-                        def _strip_ext(series):
-                            return series.astype(str).str.replace(r'\.(png|jpe?g)$', '', regex=True, case=False)
-                        combined_df['filename_base'] = _strip_ext(combined_df[key_col])
-                        classifications_df['filename_base'] = _strip_ext(classifications_df['filename'])
-                        
-                        # Merge on normalized filename
-                        merged = pd.merge(
-                            combined_df,
-                            classifications_df,
-                            on='filename_base',
-                            how='left',
-                            suffixes=('', '_class')
-                        )
-                        
-                        # Keep original filename from combined
-                        if 'filename_class' in merged.columns:
-                            merged = merged.drop('filename_class', axis=1)
-                        merged = merged.drop('filename_base', axis=1)
-                        
-                        # Save merged annotations
-                        cards_modified_path.mkdir(exist_ok=True)
-                        merged_path = cards_modified_path / 'merged_annotations.csv'
-                        merged.to_csv(merged_path, index=False)
-                        print(f"Auto-merged {len(merged)} annotations to {merged_path}")
-                        print(f"Merged columns: {list(merged.columns)}")
-                    else:
-                        print("Warning: no card-name column (mask_file/filename) to join the CSVs on - "
-                              f"tabular columns: {list(combined_df.columns)}, classification columns: {list(classifications_df.columns)}")
-                        merged_path = cards_modified_path / 'merged_annotations.csv'
-                        combined_df.to_csv(merged_path, index=False)
-                else:
-                    # No classifications, use combined CSV directly as merged
-                    cards_modified_path.mkdir(exist_ok=True)
-                    merged_path = cards_modified_path / 'merged_annotations.csv'
-                    combined_df.to_csv(merged_path, index=False)
-                    print(f"No classifications found, using combined CSV as merged")
-                    
-            except Exception as e:
-                print(f"Warning: Auto-merge failed: {e}")
-                import traceback
-                traceback.print_exc()
-                # Continue with export anyway
-        
-        # Determine export folder (prefer cards_modified if it has content)
-        if cards_modified_path and cards_modified_path.exists() and any(cards_modified_path.iterdir()):
-            export_folder = cards_modified_path
-        else:
-            export_folder = cards_path
-        
-        # Load merged annotations if available
-        import pandas as pd
-        merged_path = cards_modified_path / 'merged_annotations.csv' if cards_modified_path else None
-        
-        # Create final metadata with new IDs
-        metadata_df = None
-        if merged_path and merged_path.exists():
-            metadata_df = pd.read_csv(merged_path)
-            print(f"Loaded merged annotations: {len(metadata_df)} rows")
-            print(f"Merged columns: {list(metadata_df.columns)}")
-        elif combined_csv_path.exists():
-            # Use combined CSV if no merged exists
-            metadata_df = pd.read_csv(combined_csv_path)
-            print(f"Loaded combined CSV: {len(metadata_df)} rows")
-            print(f"Combined columns: {list(metadata_df.columns)}")
-        
-        # Load classifications to ensure we have type column
-        classifications_df = None
-        classifications_path = cards_modified_path / 'classifications.csv' if cards_modified_path else None
-        if classifications_path and classifications_path.exists():
-            classifications_df = pd.read_csv(classifications_path)
-            print(f"Loaded classifications: {len(classifications_df)} rows")
-            print(f"Classifications columns: {list(classifications_df.columns)}")
-        
-        # Create ZIP in temporary location
-        import tempfile
-        import zipfile
-        
-        temp_dir = tempfile.mkdtemp()
-        zip_path = Path(temp_dir) / f"{acronym}.zip"
-        
-        try:
-            # Get all card images sorted
-            # Skip cards the operator excluded in Post Processing
-            excluded_set = set(_read_excluded_cards(cards_modified_path)) if cards_modified_path else set()
-            all_card_files = [f for f in export_folder.iterdir()
-                              if f.suffix.lower() in ['.png', '.jpg', '.jpeg']]
-            # Natural order (page_2 before page_10), the same order the
-            # Post Processing grid shows, so the exported IDs follow the plates.
-            def _natural_key(f):
-                return [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', f.name)]
 
-            card_images = sorted([f for f in all_card_files if f.name not in excluded_set],
-                                 key=_natural_key)
-            excluded_count = len(all_card_files) - len(card_images)
-            print(f"Found {len(card_images)} card images to export ({excluded_count} excluded)")
-            
-            # Prepare final metadata with new IDs
-            final_metadata = []
-            
-            for idx, img_file in enumerate(card_images, 1):
-                new_id_with_ext = f"{acronym}_{idx}{img_file.suffix}"  # Include extension
-                
-                # Initialize row with id
-                row_data = {'id': new_id_with_ext}
-                
-                # Try to find matching row in metadata
-                matched = False
-                if metadata_df is not None:
-                    # Try different column names for matching
-                    for col in ['mask_file', 'filename', 'Filename', 'file']:
-                        if col in metadata_df.columns:
-                            # Normalize both sides for comparison (remove extensions)
-                            img_base = img_file.stem  # filename without extension
-                            
-                            # Try exact match first
-                            mask = metadata_df[col] == img_file.name
-                            if not mask.any():
-                                # Try without extension
-                                mask = metadata_df[col].str.replace('.png', '').str.replace('.jpg', '').str.replace('.jpeg', '') == img_base
-                            
-                            if mask.any():
-                                row = metadata_df[mask].iloc[0]
-                                
-                                # Copy all columns except unwanted ones (position/rotation are
-                                # internal orientation-classifier fields, not export metadata)
-                                exclude_cols = ['mask_file', 'filename', 'Filename', 'filename_base', 'file', 'ID', 'id', 'position', 'rotation']
-                                for metadata_col in metadata_df.columns:
-                                    if metadata_col not in exclude_cols:
-                                        row_data[metadata_col] = row[metadata_col]
-                                
-                                matched = True
-                                print(f"Matched {img_file.name} via column '{col}'")
-                                break
-                
-                # Ensure 'type' is present from classifications if available
-                if classifications_df is not None and 'type' not in row_data:
-                    # Try to match with classifications
-                    img_base = img_file.stem
-                    for col in ['filename', 'Filename']:
-                        if col in classifications_df.columns:
-                            mask = classifications_df[col].str.replace('.png', '').str.replace('.jpg', '').str.replace('.jpeg', '') == img_base
-                            if mask.any():
-                                class_row = classifications_df[mask].iloc[0]
-                                if 'type' in class_row:
-                                    row_data['type'] = class_row['type']
-                                    print(f"Added type '{class_row['type']}' for {img_file.name}")
-                                break
-                
-                final_metadata.append(row_data)
-            
-            # Create final metadata DataFrame
-            final_df = pd.DataFrame(final_metadata)
-            
-            # Reorder columns: id first, then type (if present), then others alphabetically
-            cols = ['id']
-            if 'type' in final_df.columns:
-                cols.append('type')
-            # Add remaining columns alphabetically
-            remaining = sorted([col for col in final_df.columns if col not in cols])
-            cols.extend(remaining)
-            final_df = final_df[cols]
-            
-            # Save metadata to temp file — all fields as text
-            metadata_temp_path = Path(temp_dir) / f"{acronym}_metadata.csv"
-            final_df = final_df.astype(str).replace({'nan': '', 'None': ''})
-            _write_metadata_csv(final_df, metadata_temp_path)
-            xlsx_temp_path = Path(temp_dir) / f"{acronym}_metadata.xlsx"
-            if include_xlsx:
-                final_df.to_excel(xlsx_temp_path, index=False)
-            print(f"Created final metadata with {len(final_df)} rows and columns: {list(final_df.columns)}")
-            
-            # Create ZIP
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                # Add images with new names, embedding the DPI the page was
-                # rasterized at so the file's own metadata carries it (PNG pHYs
-                # chunk / JPEG JFIF marker), not just the pixel dimensions.
-                import io
-                from PIL import Image
-                for idx, img_file in enumerate(card_images, 1):
-                    new_name = f"{acronym}_{idx}{img_file.suffix}"
-                    with Image.open(img_file) as im:
-                        buf = io.BytesIO()
-                        save_kwargs = {'dpi': (PDF_RENDER_DPI, PDF_RENDER_DPI)}
-                        if img_file.suffix.lower() in ('.jpg', '.jpeg'):
-                            save_kwargs['format'] = 'JPEG'
-                        else:
-                            save_kwargs['format'] = 'PNG'
-                        im.save(buf, **save_kwargs)
-                        zipf.writestr(new_name, buf.getvalue())
-                    print(f"Added {img_file.name} as {new_name} ({PDF_RENDER_DPI} DPI)")
-                
-                # Add metadata
-                zipf.write(metadata_temp_path, f"{acronym}_metadata.csv")
-                print(f"Added metadata CSV")
-                if include_xlsx:
-                    zipf.write(xlsx_temp_path, f"{acronym}_metadata.xlsx")
-        
-            # Send the ZIP file, with export counts exposed as headers so the
-            # frontend can report "exported vs excluded" after download.
-            response = send_file(
-                str(zip_path),
-                as_attachment=True,
-                download_name=f"{acronym}.zip",
-                mimetype='application/zip'
-            )
-            response.headers['X-Export-Total'] = str(len(all_card_files))
-            response.headers['X-Export-Exported'] = str(len(card_images))
-            response.headers['X-Export-Excluded'] = str(excluded_count)
-            return response
-            
-        finally:
-            # Cleanup will happen after send_file completes
-            pass
-        
+        import tempfile
+        try:
+            result = lens_core.export_project(project_manager.get_project_path(project_id),
+                                              acronym, include_xlsx, out_dir=tempfile.mkdtemp())
+        except lens_core.LensError as e:
+            return jsonify({'error': str(e), 'success': False}), 404
+
+        # Send the ZIP file, with export counts exposed as headers so the
+        # frontend can report "exported vs excluded" after download.
+        response = send_file(
+            result['zip_path'],
+            as_attachment=True,
+            download_name=f"{acronym}.zip",
+            mimetype='application/zip'
+        )
+        response.headers['X-Export-Total'] = str(result['total'])
+        response.headers['X-Export-Exported'] = str(result['exported'])
+        response.headers['X-Export-Excluded'] = str(result['excluded'])
+        return response
+
     except Exception as e:
         return handle_error(e, "exporting the project results")
 
