@@ -626,29 +626,84 @@ def _detect_with_rescue(pdir, model_name, confidence, target, skipped, rule, tau
             'rescued': rescued_total}
 
 
-def refine_sam(pdir: Path, pages=None, force=False) -> dict:
+def append_outlines(pdir: Path, page: str, polys, actor='agent') -> list:
+    """Add vessel outlines (page pixels) after the existing ones; returns
+    their ids. Metadata of the existing vessels is untouched."""
+    from utils import write_polygons_sidecar
+    old, expansion = _polygons(pdir, page)
+    write_polygons_sidecar(pdir / 'masks', page, old + [list(map(list, p)) for p in polys],
+                           expansion_px=expansion)
+    ids = list(range(len(old), len(old) + len(polys)))
+    _append_log(pdir, {'actor': actor, 'op': 'append_outlines', 'page': page, 'ids': ids})
+    return ids
+
+
+def _area(poly) -> float:
+    p = np.asarray(poly, np.float64).reshape(-1, 2)
+    return 0.5 * abs(np.dot(p[:, 0], np.roll(p[:, 1], 1)) - np.dot(p[:, 1], np.roll(p[:, 0], 1)))
+
+
+def refine_sam(pdir: Path, pages=None, force=False, ids=None, dedupe=True,
+               min_kept=None) -> dict:
     """Redraw every vessel outline with SAM2 + LoRA (lens_sam). Vessel order and
     count stay the same, so LLM metadata stays aligned. Pages reviewed by a
-    person are skipped unless force=True."""
+    person are skipped unless force=True. ``ids`` ({page: [ids]}) limits the
+    redrawing to those vessels. With ``dedupe`` an outline that repeats another
+    (lens_checks.duplicate_outlines) is dropped afterwards. With ``min_kept``
+    (e.g. 0.7) a new outline smaller than that share of the old one is
+    refused: on a drawing in several pieces (a cauldron and its handle, the
+    views of a lamp) SAM2 keeps only one piece."""
     import lens_sam
     from utils import write_polygons_sidecar
     target = [resolve_page(pdir, p) for p in pages] if pages else page_ids(pdir)
     reviewed = _reviewed(pdir)
     skipped = [p for p in target if p in reviewed and not force]
-    done, changed_total = [], 0
+    done, changed_total, dropped = [], 0, {}
     for page in target:
         if page in skipped:
             continue
         polys, expansion = _polygons(pdir, page)
         if not polys:
             continue
-        new, changed = lens_sam.refine_page(Image.open(page_image_path(pdir, page)), polys)
+        sel = [i for i in (range(len(polys)) if ids is None else ids.get(page, [])) if i < len(polys)]
+        if not sel:
+            continue
+        redrawn, changed = lens_sam.refine_page(Image.open(page_image_path(pdir, page)),
+                                                [polys[i] for i in sel])
+        new = list(polys)
+        for i, p in zip(sel, redrawn):
+            if min_kept and _area(p) < min_kept * _area(polys[i]):
+                changed -= 1
+                continue
+            new[i] = p
         write_polygons_sidecar(pdir / 'masks', page, new, expansion_px=expansion)
+        if dedupe:
+            import lens_checks
+            gray = np.array(Image.open(page_image_path(pdir, page)).convert('L'))
+            drop, notes = lens_checks.duplicate_outlines(gray, new)
+            if drop:
+                _drop_outlines(pdir, page, drop)
+                dropped[page] = notes
         done.append(page)
         changed_total += changed
-    _append_log(pdir, {'actor': 'cli', 'op': 'refine_sam', 'pages': done})
+    _append_log(pdir, {'actor': 'cli', 'op': 'refine_sam', 'pages': done, 'duplicates': dropped})
     return {'pages_refined': len(done), 'outlines_changed': changed_total,
+            'duplicates_dropped': sum(map(len, dropped.values())), 'duplicates': dropped,
             'skipped_reviewed': skipped}
+
+
+def _drop_outlines(pdir: Path, page: str, ids):
+    """Remove vessels by id, outline and metadata together."""
+    from utils import write_polygons_sidecar
+    polys, expansion = _polygons(pdir, page)
+    keep = [i for i in range(len(polys)) if i not in set(ids)]
+    write_polygons_sidecar(pdir / 'masks', page, [polys[i] for i in keep], expansion_px=expansion)
+    meta_path = pdir / 'masks' / f'{page}{META_SUFFIX}'
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        v = meta.get('vessels', [])
+        meta['vessels'] = [v[i] if i < len(v) else {} for i in keep]
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
 
 
 def extract_cards(pdir: Path, expansion_px=None, clean=True) -> dict:
@@ -697,7 +752,15 @@ def _merge_metadata(pdir: Path) -> int:
             if extra:
                 hit += 1
         rows.append({**r.to_dict(), **{k: ('' if v is None else str(v)) for k, v in extra.items()}})
-    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    out = pd.DataFrame(rows)
+    if 'context' in out:
+        # one spelling per tomb ("FSC 2003-2009, t. 168" = "T. 168"); the text
+        # as printed stays in context_printed where it differs
+        import lens_checks
+        printed = out['context'].fillna('').astype(str)
+        out['context'] = lens_checks.normalise_contexts(list(printed))
+        out['context_printed'] = [p if p != c else '' for p, c in zip(printed, out['context'])]
+    out.to_csv(csv_path, index=False)
     return hit
 
 

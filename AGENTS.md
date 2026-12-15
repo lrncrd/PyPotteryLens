@@ -94,16 +94,44 @@ checks per detection go to `masks/<page>_detect.json`.
 `refine` redraws every outline with SAM2.1-large + ArchaeoVision's LoRA (box +
 centre prompt); weights from `LENS_SAM2_CKPT` / `LENS_SAM2_LORA`, by default in
 `../ArchaeoVision`. Evaluation (CALES, CRUST, PDG): YOLO F1 95.6, + axis rescue +
-SAM2 96.5 (+1.0, CI 0.1-2.0).
+SAM2 96.5 (+1.0, CI 0.1-2.0). Afterwards an outline that repeats another (at
+least 90 % inside a larger one and at least half its size: YOLO boxed a vessel
+and its neck, SAM2 grew both to one shape) is dropped; the larger is kept unless
+what it adds is only lettering, i.e. a swallowed caption
+(`lens_checks.duplicate_outlines`).
 
 `--mode read` also checks the page: catalogue numbers with no outline, outlines
-that are not pottery or hold two drawings. Flagged pages get a `check` column in
-`cards/mask_info.csv`: review those first (in the evaluation a quarter of the pages
-were flagged and they held about half of YOLO's misses).
+that are not pottery or hold two drawings. Where it names drawings without an
+outline, a third pass asks the model to box just those (with number, type,
+context, and whether they are pottery); each box is snapped to the ink inside it
+and refused if the model says it is not pottery, if it holds no ink, or if it
+lies on an outline already there (`lens_vlm.locate_missing`,
+`lens_checks.accept_new_drawing`). After the batch SAM2 redraws the added
+outlines (`--no-sam` keeps the ink outlines, `--no-recover` skips the pass).
+YOLO misses thin unshaded drawings entirely (on Capestrano not even at
+confidence 0.1), and these are what the check finds. Pages still flagged, and
+pages with added drawings, get a `check` column in `cards/mask_info.csv`:
+review those first.
 
 `--mode read` shows the model the YOLO outlines and asks only for the page data:
-page, plate, figure, catalogue number, group letter, context (tomb, layer...)
-from the caption, and scale. Add fields with `--field "name=description"` and
+page, plate, figure, catalogue number, typological label (`type`), group
+(section heading or panel letter), context (tomb, layer...) and scale. It asks
+twice: a short pass for catalogue numbers, page data and the page check, then a
+pass for the other fields and the labels that name a group's context ("T. 336").
+In one long answer Gemma paired numbers with the wrong outlines on crowded
+plates. Each drawing then gets the context label of its page cell, the area
+bounded by the page's separator lines (`lens_checks.assign_context`), instead of
+the model's guess. Labels in the page header or footer (running heads), labels
+that are a section heading, and captions of a single numbered drawing are not
+used as contexts (`lens_checks.context_label_filter`). `extract` writes one
+spelling per tomb: the series prefix whose tomb numbers coincide with the
+unprefixed labels ("FSC 2003-2009, t. 168" on figures, "T. 168" on plates) is
+the publication's own and is dropped, other series keep theirs; the text as
+printed is kept in `context_printed` (`lens_checks.normalise_contexts`). On 6 hand-checked Capestrano pages (4 plates, 2 typology
+figures): numbers 81/87, context 87/88, type 32/32, against 50, 0 and 0 with a
+single short pass (`experiments/llm_eval/gold_fields`, `score_fields.py`). It
+takes about 3 minutes a page with Gemma 4 12B in 8-bit.
+Add fields with `--field "name=description"` and
 publication-specific hints with `--prompt`. The geometry is never touched, so it
 also runs on pages a person reviewed. In the evaluation in
 `experiments/llm_eval` (244 gold pages) YOLO found vessels better (F1 90) than

@@ -28,6 +28,7 @@ import re
 import sys
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 import lens_core as core
@@ -36,10 +37,16 @@ DEFAULT_FIELDS = {
     'page': 'page number printed on the publication page (same for all drawings)',
     'plate': 'plate/table identifier, e.g. "Tav. III", "Pl. 12" (same for all drawings)',
     'figure': 'figure identifier, e.g. "Fig. 3", "Abb. 5"',
-    'number': 'catalogue number printed next to or inside THIS drawing, e.g. "1", "14", "2a"',
-    'group': 'letter or label of the panel/group THIS drawing belongs to, e.g. "A", "B"',
-    'context': 'find context of THIS drawing as given by the caption (tomb, layer, US, '
-               'site), e.g. "tomba 2"',
+    'number': 'catalogue number of THIS drawing, printed next to, under or inside it, e.g. '
+              '"1", "14", "2a"; a letter label counts too, e.g. "a", "c, f"; in a caption like '
+              '"t. 180, n. 4" it is "4"',
+    'type': 'typological label printed with THIS drawing, e.g. "Tipo H.290.B.3", "Form 12a" '
+            '(not the catalogue number)',
+    'group': 'heading or letter of the panel/section THIS drawing belongs to, e.g. "A", '
+             '"Piatti ad ampia vasca (H.290.A)"',
+    'context': 'find context of THIS drawing (tomb, layer, US, site), from its caption or from '
+               'a label next to its group of drawings, e.g. "tomba 2", "T. 336", '
+               '"FSC 2003-2009, t. 180"',
     'scale': 'drawing scale of THIS drawing from the caption or a scale note, e.g. "1:3"',
 }
 
@@ -78,7 +85,12 @@ catalogue numbers run:
 Each vessel has either "id" (an existing outline you keep) or "box" (a new one).
 """
 
-_READ = """This is a page from an archaeological publication. An automatic detector has
+# Read mode asks twice. The first pass (catalogue numbers, page data and the
+# page check) is the short prompt that reads numbers best: asked in the same
+# answer as type, context and group, Gemma pairs numbers with the wrong outlines
+# on crowded plates (Capestrano Tav. 123: 18/20 right alone, 3/20 in the long
+# prompt). The second pass reads the rest and the context labels.
+_READ_NUMBERS = """This is a page from an archaeological publication. An automatic detector has
 already outlined {n} pottery drawings, each drawn as a coloured shape with a white
 number on a coloured tag (ids 0 to {last}). These tags are software labels, NOT
 catalogue numbers. Do not add, remove or move any drawing: only read the text.
@@ -100,6 +112,117 @@ Return ONLY a JSON object with one entry per id:
  "vessels": [{{"id": 0, "number": "1"}}, {{"id": 1, "number": "2"}}, ...],
  "missing": [], "not_pottery": [], "merged": []}}
 """
+NUMBER_FIELDS = ('page', 'plate', 'figure', 'number', 'scale')
+_NUMBER_DESC = ('catalogue number printed next to or inside THIS drawing, e.g. "1", "14", "2a"; '
+                'a letter or letters used as the drawing\'s label count too, e.g. "a", "b", "c, f"')
+
+_READ = """This is a page from an archaeological publication. An automatic detector has
+already outlined {n} pottery drawings, each drawn as a coloured shape with a white
+number on a coloured tag (ids 0 to {last}). These tags are software labels, NOT
+catalogue numbers. Do not add, remove or move any drawing: only read the text.
+
+For each outlined drawing read these fields (null when absent or unreadable):
+{fields}
+Fields that are the same for every drawing on the page go once in "page_fields".
+Copy text exactly as printed; do not guess numbers you cannot read.
+
+How the text on such pages belongs to the drawings:
+- A label beside or under a group of drawings, often set apart by lines or space
+  (e.g. "T. 336", "tomba 12", "US 104"), is the context of EVERY drawing in that
+  group: repeat it for each of them. A single such label in a corner of the page
+  is the context of every drawing on the page.
+- A heading over a panel or section is the group of every drawing under it.
+- One caption may hold several fields: "Tipo H.290.B.3 (FSC 2003-2009, t. 180, n. 4)"
+  is type "Tipo H.290.B.3", context "FSC 2003-2009, t. 180", number "4".
+Give every field you can read for every drawing; leave out only what is not on the page.
+
+Also list "context_labels": every label that gives the context of a whole group of
+drawings or of the whole page (e.g. "T. 336"), with its box {box_desc} in 0-1000
+image coordinates; [] when contexts appear only in each drawing's own caption.
+
+Return ONLY a JSON object with one entry per id:
+{{"page_fields": {{"page": "45", "plate": "Tav. III"}},
+ "vessels": [{{"id": 0, "number": "1", "context": "T. 12", "group": "A"}},
+             {{"id": 1, "number": "2", "type": "Tipo B.4", "context": "T. 12", "group": "A"}}, ...],
+ "context_labels": [{{"text": "T. 12", "box": {box_example}}}]}}
+"""
+
+
+# Third pass, only on pages whose check lists drawings without an outline: the
+# model boxes just those. On Capestrano YOLO missed thin, unshaded drawings
+# entirely (not even at confidence 0.1), and the check named them correctly.
+_LOCATE = """This is a page from an archaeological publication. Some drawings are already
+outlined as coloured shapes with a white number on a coloured tag. These drawings
+on the page have NO outline yet:
+{items}
+
+For each of them give the box of the drawing itself, {box_desc} in 0-1000 image
+coordinates: tight around all the lines of that drawing, without its caption,
+catalogue number or the labels next to it. Also read its fields (null when absent),
+the same way as for the outlined drawings:
+{fields}
+and say whether it is pottery (a ceramic vessel, fragment or lamp: true) or not
+(metal, glass, bone or stone objects: false).
+Leave out a drawing you cannot find, and never box a drawing that is already outlined.
+
+Return ONLY a JSON object:
+{{"drawings": [{{"label": "5", "box": {box_example}, "figure": "Fig. 2", "number": "5",
+  "type": null, "context": "T. 12", "pottery": true}}, ...]}}
+"""
+
+_PLAIN_NUMBER = re.compile(r'^[A-Za-z]?\d{1,4}[A-Za-z]?$')
+_CAPTION_NO = re.compile(r'\bn(?:r|o)?\.\s*(\d{1,4}[a-zA-Z]?)\b', re.IGNORECASE)
+_TYPE_LIKE = re.compile(r'^(tipo|type|typ|form|forma)\b', re.IGNORECASE)
+
+
+def merge_reads(numbers: dict, rest: dict) -> dict:
+    """Join the two read-mode passes (as page_fields + fields_by_id).
+
+    Page data and catalogue numbers come from the numbers pass, the other fields
+    from the second. The second pass's number is used only where the first one
+    holds no plain number (e.g. a whole caption "Tipo H.290.B.3 (..., n. 4)")."""
+    page_fields = {**rest.get('page_fields', {}),
+                   **{k: v for k, v in numbers.get('page_fields', {}).items() if v not in (None, '')}}
+    by_id = {}
+    for i in set(numbers['fields_by_id']) | set(rest['fields_by_id']):
+        a, b = numbers['fields_by_id'].get(i, {}), rest['fields_by_id'].get(i, {})
+        f = {**b, **{k: v for k, v in a.items() if k != 'number' and v not in (None, '')
+                     and k not in b}}
+        num_a, num_b = a.get('number'), b.get('number')
+        if num_a and _PLAIN_NUMBER.match(str(num_a).strip()):
+            f['number'] = num_a
+        elif num_b:
+            f['number'] = num_b
+        elif num_a:
+            # a whole caption read as the number: "n. 4" is the number, a
+            # typological label ("Tipo A.40.A.3") is the type
+            s = str(num_a).strip()
+            n = _CAPTION_NO.search(s)
+            if n:
+                f['number'] = n.group(1)
+            elif _TYPE_LIKE.match(s):
+                f.setdefault('type', s)
+            else:
+                f['number'] = num_a
+        if f:
+            by_id[i] = f
+    return {'page_fields': page_fields, 'fields_by_id': by_id}
+
+
+def context_labels(ann: dict, box_order: str, width: int, height: int) -> list:
+    """The read-mode "context_labels" as [{text, box: [x1, y1, x2, y2] in page px}]."""
+    out = []
+    for lab in ann.get('context_labels') or [] if isinstance(ann.get('context_labels'), list) else []:
+        if not isinstance(lab, dict) or not str(lab.get('text') or '').strip():
+            continue
+        b = lab.get('box')
+        if not (isinstance(b, list) and len(b) == 4 and all(isinstance(x, (int, float)) for x in b)):
+            continue
+        y1, x1, y2, x2 = b if box_order == 'yxyx' else (b[1], b[0], b[3], b[2])
+        out.append({'text': str(lab['text']).strip(),
+                    'box': [min(x1, x2) * width / 1000, min(y1, y2) * height / 1000,
+                            max(x1, x2) * width / 1000, max(y1, y2) * height / 1000]})
+    return out
 
 
 def page_check(ann: dict, n_existing: int) -> dict:
@@ -121,6 +244,61 @@ def page_check(ann: dict, n_existing: int) -> dict:
            'merged': ids(ann.get('merged'))}
     out['flag'] = bool(out['missing'] or out['not_pottery'] or out['merged'])
     return out
+
+
+def _norm_label(t):
+    return re.sub(r'[^0-9a-z]', '', str(t).lower())
+
+
+# fields of one drawing; page and plate come from the page (page_fields)
+PAGE_ONLY_FIELDS = ('page', 'plate')
+
+
+def locate_missing(image: Image.Image, missing: list, ask, box_order: str,
+                   page_gray: np.ndarray, polys, field_desc=None) -> tuple[list, list, str]:
+    """Box the drawings the page check listed as missing.
+
+    ``image`` is the outlined view the read passes saw, ``ask(image, prompt)``
+    returns the model's text. Each answer is snapped to the ink inside its box
+    and kept only if it passes lens_checks.accept_new_drawing (ink found, not
+    on an existing outline, not a duplicate, pottery). Returns (accepted,
+    rejected, raw): accepted items are {poly (page px), fields, label}."""
+    import lens_checks
+    box_desc, box_example = BOX_FORMATS[box_order]
+    desc = {k: v for k, v in (field_desc or DEFAULT_FIELDS).items() if k not in PAGE_ONLY_FIELDS}
+    prompt = _LOCATE.format(items='\n'.join(f'- {m}' for m in missing),
+                            fields='\n'.join(f'- "{k}": {v}' for k, v in desc.items()),
+                            box_desc=box_desc, box_example=box_example)
+    raw = ask(image, prompt)
+    try:
+        items = parse_json(raw).get('drawings') or []
+    except core.LensError:
+        return [], [{'reason': 'answer is not JSON'}], raw
+    H, W = page_gray.shape
+    accepted, rejected = [], []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict):
+            continue
+        label = str(it.get('label') or it.get('number') or '')
+        b = it.get('box')
+        if not (isinstance(b, list) and len(b) == 4 and all(isinstance(x, (int, float)) for x in b)):
+            rejected.append({'label': label, 'reason': 'no box'})
+            continue
+        y1, x1, y2, x2 = b if box_order == 'yxyx' else (b[1], b[0], b[3], b[2])
+        box_px = [max(0, min(x1, x2)) * W / 1000, max(0, min(y1, y2)) * H / 1000,
+                  min(1000, max(x1, x2)) * W / 1000, min(1000, max(y1, y2)) * H / 1000]
+        pottery = it.get('pottery')
+        if isinstance(pottery, str):
+            pottery = pottery.strip().lower() in ('true', 'yes')
+        ok, poly, reason = lens_checks.accept_new_drawing(
+            page_gray, polys + [a['poly'] for a in accepted], box_px, pottery)
+        if not ok:
+            rejected.append({'label': label, 'box_px': [round(v) for v in box_px], 'reason': reason})
+            continue
+        fields = {k: str(it[k]).strip() for k in desc
+                  if it.get(k) not in (None, '', 'null')}
+        accepted.append({'label': label, 'poly': poly, 'fields': fields})
+    return accepted, rejected, raw
 
 
 def render_outlined(page: Image.Image, polys, max_side=1792) -> Image.Image:
@@ -291,6 +469,15 @@ def parse_json(text: str) -> dict:
     trailing commas)."""
     t = text.strip()
     t = re.sub(r'^```[a-zA-Z]*\n?|\n?```\s*$', '', t)
+    # an answer that is valid as it is stays as it is: smart quotes may be text
+    # read off the page (sepoltura “a”), and straightening those breaks the JSON
+    if '{' in t:
+        try:
+            ok = json.JSONDecoder().raw_decode(t[t.find('{'):])[0]
+            if isinstance(ok, dict):
+                return ok
+        except json.JSONDecodeError:
+            pass
     t = t.replace('“', '"').replace('”', '"')
     s = t.find('{')
     if s == -1:
@@ -387,13 +574,19 @@ def preview(pdir: Path, page: str, ann: dict, out: Path) -> str:
     return str(out.resolve())
 
 
-def build_prompt(mode='detect', fields=None, box_order='yxyx', grid=False, include_other=False,
-                 n_existing=0, extra_prompt='') -> str:
-    """The prompt sent with a page: what a vessel is, the box format, the fields to read."""
+def field_descriptions(fields=None) -> dict:
+    """DEFAULT_FIELDS plus the user's extra fields ("name=description")."""
     field_desc = dict(DEFAULT_FIELDS)
     for f in fields or []:
         name, _, desc = f.partition('=')
         field_desc[name.strip()] = desc.strip() or f'the value of "{name.strip()}"'
+    return field_desc
+
+
+def build_prompt(mode='detect', fields=None, box_order='yxyx', grid=False, include_other=False,
+                 n_existing=0, extra_prompt='') -> str:
+    """The prompt sent with a page: what a vessel is, the box format, the fields to read."""
+    field_desc = field_descriptions(fields)
     box_desc, box_example = BOX_FORMATS[box_order]
     common = _COMMON.format(fields='\n'.join(f'- "{k}": {v}' for k, v in field_desc.items()),
                             box_desc=box_desc,
@@ -401,8 +594,13 @@ def build_prompt(mode='detect', fields=None, box_order='yxyx', grid=False, inclu
     if not grid:
         common = common.replace('The image has a light-blue grid\nwhose labels are page coordinates',
                                 'Give positions as page coordinates')
-    if mode == 'read':
+    if mode == 'read_numbers':
+        desc = {k: (_NUMBER_DESC if k == 'number' else field_desc[k]) for k in NUMBER_FIELDS}
+        prompt = _READ_NUMBERS.format(n=n_existing, last=max(n_existing - 1, 0),
+                                      fields='\n'.join(f'- "{k}": {v}' for k, v in desc.items()))
+    elif mode == 'read':
         prompt = _READ.format(n=n_existing, last=max(n_existing - 1, 0),
+                              box_desc=box_desc, box_example=box_example,
                               fields='\n'.join(f'- "{k}": {v}' for k, v in field_desc.items()))
     elif mode == 'detect':
         prompt = _DETECT.format(common=common, box_example=box_example)
@@ -417,8 +615,17 @@ def annotate_page(pdir: Path, page: str, mode='auto', fields=None, extra_prompt=
                   backend='local', base_url=None, model=None, api_key=None, apply=True,
                   coords='norm1000', box_order=None, max_side=None, grid=None,
                   quant=8, include_other=False, force=False, refine=True,
-                  image_tokens=None) -> dict:
-    """``image_tokens``: local backend only, Gemma 4's image-token budget. The
+                  image_tokens=None, recover=True, cell_context='replace') -> dict:
+    """``recover`` (read mode): box the drawings the page check lists as having
+    no outline, and add them (``added_ids`` in the result: redraw those with
+    SAM, lens_core.refine_sam ids=).
+
+    ``cell_context`` (read mode): 'replace' gives each drawing the context
+    label of its page cell (lens_checks.assign_context); 'fill' keeps the
+    model's contexts and fills only the missing ones with short labels, and
+    never drops a context for matching a running head.
+
+    ``image_tokens``: local backend only, Gemma 4's image-token budget. The
     overnight eval (experiments/llm_eval) found 1120 far better than the default
     280 at the same speed, so 1120 is used unless another value is given."""
     if backend == 'local':
@@ -445,21 +652,70 @@ def annotate_page(pdir: Path, page: str, mode='auto', fields=None, extra_prompt=
     view = core.render_page(pdir, page, max_side=max_side, grid=grid and mode != 'read',
                             overlay=(mode in ('review', 'read')))
     image = Image.open(view['image']).convert('RGB')
-    if backend == 'local':
-        raw = call_local(image, prompt, model, quant=quant, max_soft_tokens=image_tokens)
-    else:
-        raw = call_vlm(image, prompt, base_url, model, api_key)
+
+    def ask(text):
+        if backend == 'local':
+            return call_local(image, text, model, quant=quant, max_soft_tokens=image_tokens)
+        return call_vlm(image, text, base_url, model, api_key)
+
+    raw = ask(prompt)
     parsed = parse_json(raw)
     ann, warnings = sanitize(parsed, n_existing if mode in ('review', 'read') else 0,
                              coords, view['view_size_px'], box_order)
-    check = None
+    check, new_polys = None, []
     if mode == 'read':
         ann, more = to_fields_only(ann, n_existing)
         warnings += more
-        check = page_check(parsed, n_existing)
+        # first pass: numbers, page data, page check (see _READ_NUMBERS)
+        raw_n = ask(build_prompt('read_numbers', fields, box_order, grid, include_other,
+                                 n_existing, extra_prompt))
+        parsed_n = parse_json(raw_n)
+        ann_n, _ = sanitize(parsed_n, n_existing, coords, view['view_size_px'], box_order)
+        ann_n, _ = to_fields_only(ann_n, n_existing)
+        ann = merge_reads(ann_n, ann)
+        raw = {'numbers': raw_n, 'fields': raw}
+        check = page_check(parsed_n, n_existing)
+        import lens_checks
+        page_img = Image.open(core.page_image_path(pdir, page)).convert('L')
+        gray = np.array(page_img)
+        polys = core._polygons(pdir, page)[0]
+        # third pass, only where the check names drawings without an outline:
+        # box them (lens_checks.accept_new_drawing filters the boxes)
+        if recover and check['missing'] and (force or page not in core._reviewed(pdir)):
+            found, refused, raw_l = locate_missing(image, check['missing'], lambda im, p: ask(p),
+                                                   box_order, gray, polys,
+                                                   field_descriptions(fields))
+            raw['locate'] = raw_l
+            for k, a in enumerate(found):
+                ann['fields_by_id'][str(len(polys) + k)] = a['fields']
+            check['recovered'] = [a['label'] for a in found]
+            check['refused'] = [f'{r.get("label")} ({r["reason"]})' for r in refused]
+            # settled: boxed now, or the model says not pottery / already outlined
+            got = {_norm_label(a['label']) for a in found} | {
+                _norm_label(r.get('label')) for r in refused
+                if r['reason'] in ('not pottery', 'on an existing outline')}
+            check['missing'] = [m for m in check['missing'] if _norm_label(m) not in got]
+            check['flag'] = bool(check['missing'] or check['not_pottery'] or check['merged'])
+            new_polys = [a['poly'] for a in found]
+        else:
+            new_polys = []
+        # context of grouped drawings ("T. 336" beside a group): by the page's
+        # separator lines, not by the model's guess (lens_checks.assign_context)
+        labels, dropped = lens_checks.context_label_filter(
+            context_labels(parsed, box_order, *page_img.size), page_img.height, ann['fields_by_id'])
+        warnings += [f'context label {t!r} ignored: {why}' for t, why in dropped]
+        if labels:
+            ann['fields_by_id'], notes = lens_checks.assign_context(
+                gray, polys + new_polys, labels, ann['fields_by_id'],
+                only_fill=(cell_context == 'fill'))
+            warnings += notes
+        warnings += lens_checks.clean_context(
+            ann['fields_by_id'], [] if cell_context == 'fill' else
+            [t for t, why in dropped if why.startswith('in the page')])
         # in the cards' table, so flagged pages can be found and reviewed
         ann['page_fields']['check'] = '; '.join(
-            f'{k}: {", ".join(map(str, v))}' for k, v in check.items() if k != 'flag' and v) or None
+            f'{k}: {", ".join(map(str, v))}' for k, v in check.items()
+            if k not in ('flag', 'refused') and v) or None
 
     views = pdir / core.VIEWS_DIR
     (views / f'{page}_proposal.json').write_text(json.dumps(
@@ -473,6 +729,8 @@ def annotate_page(pdir: Path, page: str, mode='auto', fields=None, extra_prompt=
               **({'check': check} if check else {}),
               'preview': preview(pdir, page, shown, views / f'{page}_proposal.png')}
     if apply:
+        if mode == 'read' and new_polys:
+            result['added_ids'] = core.append_outlines(pdir, page, new_polys, actor=f'vlm:{model}')
         result['applied'] = core.apply_page_annotation(pdir, page, ann, actor=f'vlm:{model}',
                                                        refine=refine, force=force)
     return result

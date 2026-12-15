@@ -96,13 +96,25 @@ def run(args) -> dict:
                     max_side=args.max_side, grid=False if args.no_grid else None,
                     quant=args.quant, include_other=args.include_other,
                     force=args.force, refine=not args.no_refine,
-                    image_tokens=args.image_tokens))
+                    image_tokens=args.image_tokens, recover=not args.no_recover))
                 state = 'done'
             except Exception as e:  # one bad page must not stop the batch
                 errors.append({'page': page, 'error': f'{type(e).__name__}: {e}'})
                 state = 'error'
             print(f'[vlm] {k}/{len(pages)} {page}: {state}', file=sys.stderr)
-        return {'results': results, 'errors': errors}
+        out = {'results': results, 'errors': errors}
+        # drawings read mode added: SAM2 redraws their ink-snapped outlines
+        added = {r['page']: r['added_ids'] for r in results if r.get('added_ids')}
+        if added:
+            out['added'] = sum(map(len, added.values()))
+            if not args.no_sam:
+                lens_vlm.unload_local()
+                try:
+                    out['refined'] = core.refine_sam(pdir, list(added), args.force, ids=added,
+                                                    dedupe=False, min_kept=0.7)
+                except Exception as e:  # no sam2 / weights: keep the ink outlines
+                    out['refined'] = {'error': f'{type(e).__name__}: {e}'}
+        return out
     if c == 'extract':
         return core.extract_cards(pdir, args.expansion, not args.no_clean)
     if c == 'classify':
@@ -196,6 +208,10 @@ def build_parser():
     s.add_argument('--field', action='append', default=[],
                    help='extra field, "name=description" (repeatable)')
     s.add_argument('--prompt', default='', help='notes on this publication')
+    s.add_argument('--no-recover', action='store_true',
+                   help='read mode: do not box the drawings the page check finds without an outline')
+    s.add_argument('--no-sam', action='store_true',
+                   help='read mode: keep the ink outlines of recovered drawings (no SAM2 redraw)')
     s.add_argument('--coords', choices=['norm1000', 'pixel'], default='norm1000',
                    help='coordinates the model answers in')
     s.add_argument('--dry-run', action='store_true', help='write proposal + preview only')
